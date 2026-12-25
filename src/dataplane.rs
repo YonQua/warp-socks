@@ -330,7 +330,15 @@ impl DataPlaneObserver {
         }
     }
 
-    pub(crate) fn report_window(&self, state: &mut ReportState, sockets: SocketSnapshot) {
+    pub(crate) fn report_window(
+        &self,
+        state: &mut ReportState,
+        sockets: impl FnOnce() -> SocketSnapshot,
+    ) {
+        if !log::log_enabled!(log::Level::Info) {
+            return;
+        }
+        let sockets = sockets();
         let current = self.snapshot();
         let delta = current.delta(state.counters);
         state.counters = current;
@@ -407,6 +415,12 @@ impl DataPlaneObserver {
         u64::try_from(self.inner.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
+    pub(crate) fn outer_packets(&self) -> (u64, u64) {
+        (
+            load(&self.inner.outer_tx_packets),
+            load(&self.inner.outer_rx_packets),
+        )
+    }
     fn snapshot(&self) -> CounterSnapshot {
         CounterSnapshot {
             outer_rx_packets: load(&self.inner.outer_rx_packets),

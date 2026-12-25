@@ -46,6 +46,9 @@ fn evaluate(content: &str, now: u64, max_age: Duration) -> Result<(), String> {
         .parse()
         .map_err(|_| "心跳文件格式异常".to_string())?;
 
+    if ts == 0 {
+        return Err("出口尚未就绪或已撤销".into());
+    }
     let age = now.saturating_sub(ts);
     if age > max_age.as_secs() {
         return Err(format!(

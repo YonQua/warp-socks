@@ -108,6 +108,8 @@ pub struct WgTunnel {
     observer: DataPlaneObserver,
     decap_errors: DecapErrorTracker,
     pending_network: VecDeque<Vec<u8>>,
+    // 最后释放许可，确保同一身份的下一次握手不会与旧设备重叠。
+    pub(crate) identity: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl WgTunnel {
@@ -138,6 +140,7 @@ impl WgTunnel {
         timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         Ok(Self {
+            identity: None,
             tunn,
             sock,
             reserved: config.reserved,
@@ -172,14 +175,10 @@ impl WgTunnel {
         }
     }
 
-    fn prepare_network_packet(&self, packet: &mut [u8]) -> Vec<u8> {
+    fn send_or_queue_network(&mut self, packet: &mut [u8]) -> io::Result<()> {
         self.patch_reserved(packet);
-        packet.to_vec()
-    }
-
-    fn send_or_queue_network(&mut self, packet: Vec<u8>) -> io::Result<()> {
         if self.pending_network.is_empty() {
-            match self.sock.try_send(&packet) {
+            match self.sock.try_send(packet) {
                 Ok(size) => {
                     self.observer.record_outer_tx(size);
                     return Ok(());
@@ -192,7 +191,7 @@ impl WgTunnel {
             self.observer.record_outer_tx_dropped();
             return Ok(());
         }
-        self.pending_network.push_back(packet);
+        self.pending_network.push_back(packet.to_vec());
         self.observer
             .record_outer_backlog(self.pending_network.len());
         Ok(())
@@ -261,6 +260,7 @@ impl WgTunnel {
 
     pub async fn handshake(&mut self, timeout: Duration) -> Result<()> {
         self.send_decoy_packets().await?;
+        let (tx, rx) = self.observer.outer_packets();
 
         let mut buf = [0u8; PACKET_BUF];
         match self.tunn.format_handshake_initiation(&mut buf, false) {
@@ -273,15 +273,29 @@ impl WgTunnel {
         }
 
         let deadline = tokio::time::Instant::now() + timeout;
-        while tokio::time::Instant::now() < deadline {
+        log::debug!("wg_handshake_init");
+
+        let start = tokio::time::Instant::now();
+        loop {
+            let (sent, received) = self.observer.outer_packets();
+            let (sent, received) = (sent - tx, received - rx);
             if self.tunn.time_since_last_handshake().is_some() {
+                log::info!(
+                    "wg_handshake_ok elapsed={:?} tx={sent} rx={received}",
+                    start.elapsed()
+                );
                 return Ok(());
             }
-            self.pump_once(Duration::from_millis(500)).await?;
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                anyhow::bail!(
+                    "wg_handshake_timeout elapsed={:?} tx={sent} rx={received}",
+                    start.elapsed()
+                );
+            }
+            self.pump_once(left.min(Duration::from_millis(500))).await?;
         }
-        bail!("握手在 {timeout:?} 内未完成")
     }
-
     async fn pump_once(&mut self, wait: Duration) -> Result<()> {
         let mut recv_buf = [0u8; PACKET_BUF];
         let mut resp_buf = [0u8; PACKET_BUF];
@@ -358,16 +372,17 @@ impl WgTunnel {
                 )))
             }
         }
+
         Ok(())
     }
 
     fn try_tick(&mut self) -> io::Result<()> {
         let mut buf = [0u8; PACKET_BUF];
         let packet = match self.tunn.update_timers(&mut buf) {
-            TunnResult::WriteToNetwork(packet) => Some(self.prepare_network_packet(packet)),
+            TunnResult::WriteToNetwork(packet) => Some(packet),
             TunnResult::Err(WireGuardError::ConnectionExpired) => {
                 match self.tunn.format_handshake_initiation(&mut buf, false) {
-                    TunnResult::WriteToNetwork(packet) => Some(self.prepare_network_packet(packet)),
+                    TunnResult::WriteToNetwork(packet) => Some(packet),
                     TunnResult::Done => None,
                     other => {
                         return Err(io::Error::other(format!(
@@ -421,7 +436,6 @@ impl WgTunnel {
                 }
                 TunnResult::WriteToNetwork(packet) => {
                     self.observer.record_decap(DecapOutcome::WriteToNetwork);
-                    let packet = self.prepare_network_packet(packet);
                     if let Err(error) = self.send_or_queue_network(packet) {
                         return Poll::Ready(Err(error));
                     }
@@ -481,7 +495,7 @@ impl Sink<Vec<u8>> for WgTunnel {
         this.observer.record_plaintext(Direction::Tx, &packet);
         let mut encrypted = [0u8; PACKET_BUF];
         let network = match this.tunn.encapsulate(&packet, &mut encrypted) {
-            TunnResult::WriteToNetwork(packet) => Some(this.prepare_network_packet(packet)),
+            TunnResult::WriteToNetwork(packet) => Some(packet),
             TunnResult::Done => None,
             other => return Err(io::Error::other(format!("encapsulate 异常: {other:?}"))),
         };

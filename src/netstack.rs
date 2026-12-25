@@ -99,7 +99,7 @@ impl NetConfig {
 
 /// 运行于 WireGuard packet device 上的双栈 TCP/UDP 网络栈。
 pub struct Net {
-    pub(crate) dns_cache: crate::dns::DnsCache,
+    pub(crate) dns_cache: crate::dns::cache::DnsCache,
     reactor: Arc<Reactor>,
     source_v4: Option<IpAddress>,
     source_v6: Option<IpAddress>,
@@ -198,7 +198,7 @@ impl Net {
         });
 
         Ok(Self {
-            dns_cache: crate::dns::DnsCache::default(),
+            dns_cache: crate::dns::cache::DnsCache::default(),
             reactor,
             source_v4,
             source_v6,
@@ -743,8 +743,7 @@ fn spawn_reporter(observer: DataPlaneObserver, table: SharedSocketTable) {
             let Some(table) = table.upgrade() else {
                 break;
             };
-            let sockets = socket_snapshot(&table.lock().sockets);
-            observer.report_window(&mut state, sockets);
+            observer.report_window(&mut state, || socket_snapshot(&table.lock().sockets));
         }
     });
 }

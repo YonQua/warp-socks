@@ -4,7 +4,6 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
     task::{Context as TaskContext, Poll},
 };
 
@@ -20,7 +19,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{net::TcpStream, sync::mpsc, task::JoinHandle, time::Instant};
 
 use crate::{
-    outbound::{Connected, Host, Outbound},
+    outbound::{Connected, Host},
     relay,
 };
 
@@ -30,16 +29,16 @@ type Tunnel = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 pub(crate) async fn handle_client(
     client: TcpStream,
     peer: SocketAddr,
-    outbound: Arc<dyn Outbound>,
+    handle: crate::egress::Handle,
     deadline: Instant,
 ) -> Result<()> {
     // HTTP/1 升级后不再处理 HTTP 请求，唯一隧道由当前连接直接持有。
     let (tunnel_tx, mut tunnel_rx) = mpsc::channel::<Tunnel>(1);
     let service = service_fn(move |request| {
-        let outbound = Arc::clone(&outbound);
+        let handle = handle.clone();
         let tunnel_tx = tunnel_tx.clone();
         async move {
-            let response = match forward(request, peer, outbound, tunnel_tx).await {
+            let response = match forward(request, peer, handle, tunnel_tx).await {
                 Ok(response) => response,
                 Err(error) => {
                     log::warn!("HTTP 代理请求失败: peer={peer}, error={error:#}");
@@ -149,10 +148,19 @@ fn strip_hop_headers(headers: &mut HeaderMap, upgrade: Option<HeaderValue>) {
     }
 }
 
+fn submit_tunnel(
+    tx: &mpsc::Sender<Tunnel>,
+    selected: crate::egress::Egress,
+    work: impl Future<Output = Result<()>> + Send + 'static,
+) -> Result<()> {
+    tx.try_send(Box::pin(async move { selected.run(work).await }))
+        .map_err(|_| anyhow::anyhow!("HTTP 连接重复升级或已关闭"))
+}
+
 async fn forward(
     mut request: Request<Incoming>,
     peer: SocketAddr,
-    outbound: Arc<dyn Outbound>,
+    handle: crate::egress::Handle,
     tunnel_tx: mpsc::Sender<Tunnel>,
 ) -> Result<Response<ProxyBody>> {
     let (host, port, authority) = match target(&request) {
@@ -162,22 +170,24 @@ async fn forward(
             return Ok(error_response(StatusCode::BAD_REQUEST));
         }
     };
-    let connected = outbound.connect_tcp(host, port).await?;
+    let selected = handle.acquire(None).await?;
+    let outbound = selected.outbound.clone();
+    let connected = selected
+        .run(async { Ok(outbound.connect_tcp(host, port).await?) })
+        .await?;
     if request.method() == Method::CONNECT {
         let upgrade = hyper::upgrade::on(&mut request);
-        tunnel_tx
-            .try_send(Box::pin(async move {
-                let client = upgrade.await.context("CONNECT upgrade 失败")?;
-                relay::tunnel_tcp(
-                    peer,
-                    &authority,
-                    outbound.name(),
-                    TokioIo::new(client),
-                    connected,
-                )
-                .await
-            }))
-            .map_err(|_| anyhow::anyhow!("HTTP 连接重复升级或已关闭"))?;
+        submit_tunnel(&tunnel_tx, selected, async move {
+            let client = upgrade.await.context("CONNECT upgrade 失败")?;
+            relay::tunnel_tcp(
+                peer,
+                &authority,
+                outbound.name(),
+                TokioIo::new(client),
+                connected,
+            )
+            .await
+        })?;
         return Ok(Response::new(empty_body()));
     }
 
@@ -196,9 +206,15 @@ async fn forward(
         .parse::<Uri>()?;
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(connected.stream)).await?;
-    let driver = Driver(tokio::spawn(
-        async move { connection.with_upgrades().await },
-    ));
+    let driver = Driver(tokio::spawn({
+        let lease = selected.clone();
+        async move {
+            tokio::select! {
+                _ = lease.revoked() => Ok(()),
+                result = connection.with_upgrades() => result,
+            }
+        }
+    }));
     let mut response = sender.send_request(request).await?;
     let response_upgrade = response.headers().get(header::UPGRADE).cloned();
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -206,24 +222,22 @@ async fn forward(
         let upstream_upgrade = hyper::upgrade::on(&mut response);
         strip_hop_headers(response.headers_mut(), response_upgrade);
         let (parts, _) = response.into_parts();
-        tunnel_tx
-            .try_send(Box::pin(async move {
-                let _driver = driver;
-                let (client, remote) = tokio::try_join!(client_upgrade, upstream_upgrade)?;
-                let connected = Connected {
-                    stream: Box::new(TokioIo::new(remote)),
-                    note: connected.note,
-                };
-                relay::tunnel_tcp(
-                    peer,
-                    &authority,
-                    outbound.name(),
-                    TokioIo::new(client),
-                    connected,
-                )
-                .await
-            }))
-            .map_err(|_| anyhow::anyhow!("HTTP 连接重复升级或已关闭"))?;
+        submit_tunnel(&tunnel_tx, selected, async move {
+            let _driver = driver;
+            let (client, remote) = tokio::try_join!(client_upgrade, upstream_upgrade)?;
+            let connected = Connected {
+                stream: Box::new(TokioIo::new(remote)),
+                note: connected.note,
+            };
+            relay::tunnel_tcp(
+                peer,
+                &authority,
+                outbound.name(),
+                TokioIo::new(client),
+                connected,
+            )
+            .await
+        })?;
         return Ok(Response::from_parts(parts, empty_body()));
     }
     strip_hop_headers(response.headers_mut(), None);

@@ -10,6 +10,7 @@ use crate::tunnel::Trick;
 const HEALTHCHECK_PROBE_TIMEOUT_DEFAULT: u64 = 63;
 
 pub struct AppConfig {
+    pub recovery_wait: Duration,
     pub state_dir: PathBuf,
     pub wg_conf: PathBuf,
     pub account_json: PathBuf,
@@ -46,6 +47,7 @@ impl AppConfig {
     pub fn from_env() -> Self {
         let state_dir = PathBuf::from(env_var("WARP_SOCKS_STATE_DIR", "/etc/warp-socks"));
         Self {
+            recovery_wait: recovery_wait(),
             wg_conf: state_dir.join("wg0.conf"),
             account_json: state_dir.join("account.json"),
             endpoint_state_file: state_dir.join("endpoint-state.json"),
@@ -103,6 +105,15 @@ impl AppConfig {
             healthcheck_interval: Duration::from_secs(10),
         }
     }
+}
+
+fn recovery_wait() -> Duration {
+    let seconds = env_var("WARP_SOCKS_RECOVERY_WAIT", "5")
+        .parse()
+        .ok()
+        .filter(|n| (1..=60).contains(n))
+        .unwrap_or(5);
+    Duration::from_secs(seconds)
 }
 
 fn env_var(name: &str, default: &str) -> String {

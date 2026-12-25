@@ -19,6 +19,7 @@ pub struct ProbeOutcome {
 
 #[derive(Debug)]
 pub enum ProbeError {
+    WarpOff,
     Request(String),
     MissingWarpMarker(String),
 }
@@ -26,6 +27,7 @@ pub enum ProbeError {
 impl std::fmt::Display for ProbeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::WarpOff => write!(f, "warp=off"),
             ProbeError::Request(msg) => write!(f, "请求失败: {msg}"),
             ProbeError::MissingWarpMarker(msg) => write!(f, "响应缺少 warp 标记: {msg}"),
         }
@@ -99,6 +101,9 @@ pub(crate) async fn probe_outbound(
 }
 
 fn parse_trace(body: &str) -> Result<ProbeOutcome, ProbeError> {
+    if body.lines().any(|line| line == "warp=off") {
+        return Err(ProbeError::WarpOff);
+    }
     let has_warp_marker = body
         .lines()
         .any(|line| line == "warp=on" || line == "warp=plus");

@@ -40,16 +40,21 @@ impl JsonFileEndpointStore {
     pub fn load(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         let existed = path.exists();
-        let state = if existed {
+        let mut store = Self::read(path)?;
+        store.prune_cooldowns(!existed)?;
+        Ok(store)
+    }
+
+    pub(crate) fn read(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        let state = if path.exists() {
             let data = fs::read(&path).with_context(|| format!("读取 {} 失败", path.display()))?;
             serde_json::from_slice(&data).unwrap_or_default()
         } else {
             State::default()
         };
 
-        let mut store = Self { path, state };
-        store.prune_cooldowns(!existed)?;
-        Ok(store)
+        Ok(Self { path, state })
     }
 
     fn prune_cooldowns(&mut self, force_save: bool) -> Result<()> {
@@ -104,6 +109,20 @@ impl JsonFileEndpointStore {
     /// # Errors
     /// 状态持久化失败时返回错误。
     pub fn record_success(&mut self, endpoint: &str) -> Result<()> {
+        self.record_round(endpoint, &[], Duration::ZERO)
+    }
+    pub(crate) fn record_round(
+        &mut self,
+        endpoint: &str,
+        failed: &[String],
+        duration: Duration,
+    ) -> Result<()> {
+        let now = now_unix();
+        self.state.cooldowns.retain(|_, until| *until > now);
+        let until = now + duration.as_secs();
+        for item in failed {
+            self.state.cooldowns.insert(item.clone(), until);
+        }
         self.state.last_good_endpoint = endpoint.to_string();
         self.state.cooldowns.remove(endpoint);
         self.save()

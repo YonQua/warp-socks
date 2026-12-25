@@ -31,6 +31,18 @@ pub(super) fn net_config(addresses: Vec<IpCidr>) -> NetConfig {
     config
 }
 
+fn aggregate_kind(
+    mut kinds: impl Iterator<Item = std::io::ErrorKind>,
+    default: std::io::ErrorKind,
+) -> std::io::ErrorKind {
+    let first = kinds.next().unwrap_or(default);
+    if kinds.all(|k| k == first) {
+        first
+    } else {
+        std::io::ErrorKind::Other
+    }
+}
+
 pub(super) async fn connect_tcp(net: &Net, host: Host, port: u16) -> std::io::Result<Connected> {
     // 两个地址族独立推进，单侧 DNS 停滞不阻塞另一侧已可用的地址。
     let budget = match &host {
@@ -51,8 +63,14 @@ pub(super) async fn connect_tcp(net: &Net, host: Host, port: u16) -> std::io::Re
             families.push(async move {
                 let addresses = resolve(net, DNS_SERVER, name, record_type, DNS_TIMEOUT)
                     .await
-                    .map_err(std::io::Error::other)?;
-                if record_type == RecordType::A && !addresses.is_empty() {
+                    .map_err(crate::dns::lookup_error)?;
+                if addresses.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "DNS 无地址",
+                    ));
+                }
+                if record_type == RecordType::A {
                     // RFC 8305 给较晚到达的 AAAA 一个短暂的优先窗口。
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
@@ -70,13 +88,27 @@ pub(super) async fn connect_tcp(net: &Net, host: Host, port: u16) -> std::io::Re
         while let Some(result) = families.next().await {
             match result {
                 Ok(connected) => return Ok(connected),
-                Err(error) => errors.push(error.to_string()),
+                Err(error) => errors.push(error),
             }
         }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::NotConnected,
-            format!("域名 {name} 的所有地址族连接失败: {}", errors.join("; ")),
-        ))
+        let dns_only = errors.iter().all(crate::dns::is_lookup);
+        let failure = std::io::Error::new(
+            aggregate_kind(
+                errors
+                    .iter()
+                    .map(std::io::Error::kind)
+                    .filter(|k| *k != std::io::ErrorKind::NotFound),
+                std::io::ErrorKind::NotFound,
+            ),
+            format!("域名 {name} 的所有地址族连接失败: {errors:?}"),
+        );
+        if dns_only {
+            return Err(std::io::Error::new(
+                failure.kind(),
+                crate::dns::DnsStage(failure.into()),
+            ));
+        }
+        Err(failure)
     })
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS/目标连接总预算耗尽"))??;
@@ -130,6 +162,12 @@ pub(super) async fn resolve_targets(
 }
 
 fn interleave_addresses(targets: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    // A 和 AAAA 分开拨号时已经是单一地址族，直接复用原缓冲。
+    if let Some(first) = targets.first() {
+        if targets.iter().all(|addr| addr.is_ipv4() == first.is_ipv4()) {
+            return targets;
+        }
+    }
     let mut v4 = targets
         .iter()
         .copied()
@@ -186,15 +224,22 @@ where
     while let Some((target, result)) = attempts.next().await {
         match result {
             Ok(stream) => return Ok((stream, target)),
-            Err(error) => errors.push(format!("{target}: {error}")),
+            Err(error) => errors.push((error.kind(), format!("{target}: {error}"))),
         }
     }
     Err(std::io::Error::new(
-        std::io::ErrorKind::NotConnected,
+        aggregate_kind(errors.iter().map(|e| e.0), std::io::ErrorKind::NotConnected),
         if errors.is_empty() {
             "没有可连接的目标地址".to_string()
         } else {
-            format!("所有目标地址连接失败: {}", errors.join("; "))
+            format!(
+                "所有目标地址连接失败: {}",
+                errors
+                    .into_iter()
+                    .map(|e| e.1)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
         },
     ))
 }

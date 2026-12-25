@@ -1,3 +1,5 @@
+use tokio::time::Duration;
+
 /// Supervisor 使用的健康失败阈值；这里只计数，不执行恢复动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryAction {
@@ -34,6 +36,31 @@ impl ThresholdRecovery {
             RecoveryAction::RequestExit
         } else {
             RecoveryAction::Continue
+        }
+    }
+}
+
+pub const IDENTITY_WINDOW: Duration = Duration::from_secs(60);
+
+pub(super) enum HealthDecision {
+    Healthy,
+    Observe,
+    PrepareStandby,
+    Recover,
+}
+
+impl ThresholdRecovery {
+    pub(super) fn review_business(&mut self, reachable: bool) -> HealthDecision {
+        if reachable {
+            self.on_success();
+            return HealthDecision::Healthy;
+        }
+        if self.on_failure() == RecoveryAction::RequestExit {
+            HealthDecision::Recover
+        } else if self.consecutive_failures() == 1 {
+            HealthDecision::PrepareStandby
+        } else {
+            HealthDecision::Observe
         }
     }
 }

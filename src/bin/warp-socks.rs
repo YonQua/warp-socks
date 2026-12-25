@@ -111,10 +111,10 @@ async fn run_healthcheck() -> Result<()> {
 }
 
 fn heartbeat_max_age(config: &AppConfig) -> std::time::Duration {
-    // Docker 只读心跳，不参与恢复决策。窗口覆盖 MASQUE 配置的
-    // 完整失败阈值，并额外留一轮调度余量；WireGuard 在首次失败后
-    // 由 Supervisor 撤销出口并清空心跳，不依赖这个过期窗口。
-    let rounds = config.healthcheck_failure_threshold.saturating_add(1);
-    (config.healthcheck_interval + config.healthcheck_probe_timeout) * rounds
+    // 覆盖首次探测、60 秒降级观察、最后一轮复核及调度余量。
+    // 硬故障由 Supervisor 立即清空心跳。
+    config.healthcheck_interval
+        + config.healthcheck_probe_timeout
+        + warp_rs::health::recovery::IDENTITY_WINDOW
         + std::time::Duration::from_secs(10)
 }
