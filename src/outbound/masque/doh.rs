@@ -37,6 +37,7 @@ struct CacheEntry {
 
 /// 域名 → IP 的 TTL 缓存 + 复用的标准 TLS 配置。
 pub(super) struct DnsCache {
+    pub(super) pending: crate::dns::Lookups<String, IpAddr>,
     entries: Mutex<HashMap<String, CacheEntry>>,
     tls: Arc<rustls::ClientConfig>,
 }
@@ -57,6 +58,7 @@ impl DnsCache {
         .with_root_certificates(roots)
         .with_no_client_auth();
         Ok(Self {
+            pending: Default::default(),
             entries: Mutex::new(HashMap::new()),
             tls: Arc::new(cfg),
         })
@@ -131,10 +133,9 @@ impl DnsCache {
             .context("DoH 响应读取超时")??;
 
         let (addrs, ttl) = parse_dns_response(&body, 0, record_type)?;
-        let ip = addrs
-            .into_iter()
-            .next()
-            .context("DoH 响应未包含请求的地址记录")?;
+        let ip = addrs.into_iter().next().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "DoH 响应未包含请求的地址记录")
+        })?;
         self.store(domain, ip, Duration::from_secs(u64::from(ttl)))
             .await;
         Ok(ip)

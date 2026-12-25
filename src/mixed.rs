@@ -8,12 +8,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::egress::Handle;
 use anyhow::{Context, Result};
 use log::{error, warn};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{timeout_at, Instant};
 
 use crate::outbound::Outbound;
 use crate::{http_proxy, socks4, socks5};
@@ -30,8 +31,57 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
 // IP 栈单 TCP 缓冲 512 KiB；限制业务并发为恢复和探测保留内存。
 const MAX_CONNECTIONS: usize = 64;
-const RECOVERY_WAIT: Duration = Duration::from_secs(5);
+static REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+// 等待者只持有入口 socket，不进入协议处理或出口恢复队列。
+const MAX_WAITING: usize = 8;
+const ADMISSION_WAIT: Duration = Duration::from_millis(10);
+
+#[derive(Clone)]
+struct Admission {
+    active: Arc<Semaphore>,
+    waiting: Arc<Semaphore>,
+}
+
+enum Slot {
+    Ready(OwnedSemaphorePermit),
+    Waiting(OwnedSemaphorePermit, Arc<Semaphore>),
+}
+
+impl Admission {
+    fn reserve(&self) -> Option<Slot> {
+        if let Ok(permit) = self.active.clone().try_acquire_owned() {
+            return Some(Slot::Ready(permit));
+        }
+        let slot = self.waiting.clone().try_acquire_owned().ok()?;
+        Some(Slot::Waiting(slot, self.active.clone()))
+    }
+}
+
+impl Slot {
+    async fn acquire(self, started: Instant, id: u64) -> Option<OwnedSemaphorePermit> {
+        match self {
+            Self::Ready(permit) => Some(permit),
+            Self::Waiting(_slot, active) => {
+                let deadline = started + ADMISSION_WAIT;
+                let permit = timeout_at(deadline, active.acquire_owned())
+                    .await
+                    .ok()?
+                    .ok()?;
+                // 任务首次获得调度时可能已经过期，即使此时许可恰好可用。
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                log::debug!(
+                    "connection={id} stage=admission result=waited wait_ms={}",
+                    started.elapsed().as_millis()
+                );
+                Some(permit)
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum ListenMode {
@@ -40,16 +90,16 @@ pub enum ListenMode {
 }
 
 pub async fn serve(outbound: Arc<dyn Outbound>, mode: ListenMode) -> Result<()> {
-    let (_owner, state) = watch::channel(Some(outbound));
+    let (mut owner, state) = crate::egress::channel(Duration::from_secs(5));
+    owner.publish(1, outbound);
     serve_managed(state, mode).await
 }
-
-pub(crate) async fn serve_managed(
-    state: watch::Receiver<Option<Arc<dyn Outbound>>>,
-    mode: ListenMode,
-) -> Result<()> {
+pub(crate) async fn serve_managed(state: Handle, mode: ListenMode) -> Result<()> {
     let listeners = bind_listeners(mode).await?;
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let admission = Admission {
+        active: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        waiting: Arc::new(Semaphore::new(MAX_WAITING)),
+    };
     let mut tasks = tokio::task::JoinSet::new();
     for (listen_addr, listener, lan_only) in listeners {
         tasks.spawn(accept_loop(
@@ -57,7 +107,7 @@ pub(crate) async fn serve_managed(
             listen_addr,
             lan_only,
             state.clone(),
-            Arc::clone(&permits),
+            admission.clone(),
         ));
     }
     match tasks.join_next().await {
@@ -117,13 +167,12 @@ async fn accept_loop(
     listener: TcpListener,
     listen_addr: SocketAddr,
     lan_only: bool,
-    state: watch::Receiver<Option<Arc<dyn Outbound>>>,
-    permits: Arc<Semaphore>,
+    state: Handle,
+    admission: Admission,
 ) -> Result<()> {
     log::info!("代理监听已就绪: {listen_addr}");
     let mut connections = tokio::task::JoinSet::new();
     loop {
-        // 接受后再分配容量，满载时及时关闭，避免在应用层堆积等待任务。
         let accepted = tokio::select! {
             result = connections.join_next(), if !connections.is_empty() => {
                 if let Some(Err(error)) = result {
@@ -151,60 +200,29 @@ async fn accept_loop(
             warn!("自动监听拒绝非 LAN 客户端: {peer}");
             continue;
         }
-        let permit = Arc::clone(&permits).try_acquire_owned();
-        let Ok(permit) = permit else {
-            warn!("代理连接容量已满: {peer}");
+        let id = REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let started = Instant::now();
+        let Some(slot) = admission.reserve() else {
+            warn!("代理连接容量已满 connection={id} peer={peer} stage=admission result=queue_full");
             continue;
         };
-        let mut state = state.clone();
+        let waiting = matches!(slot, Slot::Waiting(..));
+        let state = state.for_connection(id);
         connections.spawn(async move {
-            let _permit = permit;
-            let ready = timeout(RECOVERY_WAIT, async {
-                loop {
-                    if let Some(outbound) = state.borrow_and_update().clone() {
-                        return Ok::<_, watch::error::RecvError>(outbound);
-                    }
-                    state.changed().await?;
-                }
-            })
-            .await;
-            match ready {
-                Ok(Ok(outbound)) => {
-                    tokio::select! {
-                        result = dispatch(client, peer, outbound) => {
-                            if let Err(e) = result { warn!("连接 {peer} 处理失败: {e:#}"); }
-                        }
-                        _ = state.changed() => {
-                            log::debug!("出口已失效，释放连接: {peer}");
-                        }
-                    }
-                }
-                _ => {
-                    // 失败回复也有生命周期：HTTP keep-alive 不能永久占用恢复中的出口。
-                    tokio::select! {
-                        _ = timeout(HANDSHAKE_TIMEOUT, dispatch(client, peer, Arc::new(Unavailable))) => {}
-                        _ = state.changed() => {}
-                    }
-                }
+            let Some(permit) = slot.acquire(started, id).await else {
+                warn!("代理连接容量已满 connection={id} peer={peer} stage=admission result=timeout wait_ms={}", started.elapsed().as_millis());
+                return;
+            };
+            let result = dispatch(client, peer, state, started + HANDSHAKE_TIMEOUT).await;
+            drop(permit);
+            if let Err(e) = result {
+                warn!("connection={id} peer={peer} error={e:#}");
             }
         });
-    }
-}
-
-struct Unavailable;
-
-#[async_trait::async_trait]
-impl Outbound for Unavailable {
-    fn name(&self) -> &'static str {
-        "recovering"
-    }
-
-    async fn connect_tcp(
-        &self,
-        _: crate::outbound::Host,
-        _: u16,
-    ) -> io::Result<crate::outbound::Connected> {
-        Err(io::Error::new(io::ErrorKind::NotConnected, "出口尚未就绪"))
+        if waiting {
+            // 满载时让已就绪的连接先处理关闭事件，避免连续 accept 占满等待名额。
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -230,22 +248,28 @@ fn is_connection_error(e: &io::Error) -> bool {
     )
 }
 
-async fn dispatch(client: TcpStream, peer: SocketAddr, outbound: Arc<dyn Outbound>) -> Result<()> {
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+async fn dispatch(
+    client: TcpStream,
+    peer: SocketAddr,
+    state: Handle,
+    deadline: Instant,
+) -> Result<()> {
     let mut first_byte = [0u8; 1];
-    let n = timeout_at(deadline, client.peek(&mut first_byte))
-        .await
-        .context("代理协议探测超时")??;
-    if n == 0 {
-        return Ok(());
+    match timeout_at(deadline, client.peek(&mut first_byte)).await {
+        Err(_) => {
+            log::debug!("peer={peer} stage=protocol_detection result=timeout");
+            return Ok(());
+        }
+        Ok(Ok(0)) => return Ok(()),
+        Ok(Err(error)) => return Err(error.into()),
+        Ok(Ok(_)) => {}
     }
     match first_byte[0] {
-        0x05 => socks5::handle_client(client, peer, outbound, deadline).await,
-        0x04 => socks4::handle_client(client, peer, &*outbound, deadline).await,
-        _ => http_proxy::handle_client(client, peer, outbound, deadline).await,
+        5 => socks5::handle_client(client, peer, state, deadline).await,
+        4 => socks4::handle_client(client, peer, state, deadline).await,
+        _ => http_proxy::handle_client(client, peer, state, deadline).await,
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

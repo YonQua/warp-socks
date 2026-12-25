@@ -85,6 +85,14 @@ pub fn candidate_pool(manual_csv: &str) -> Vec<String> {
 /// lib/domain/endpoints.sh: reorder_endpoint_candidates。
 #[must_use]
 pub fn plan_candidates(pool: Vec<String>, store: &JsonFileEndpointStore) -> Vec<String> {
+    plan_from(pool, store, None)
+}
+
+pub(crate) fn plan_from(
+    pool: Vec<String>,
+    store: &JsonFileEndpointStore,
+    cursor: Option<&str>,
+) -> Vec<String> {
     let mut merged = Vec::new();
     if let Some(last_good) = store.last_good().filter(|endpoint| pool.contains(endpoint)) {
         merged.push(last_good);
@@ -92,9 +100,18 @@ pub fn plan_candidates(pool: Vec<String>, store: &JsonFileEndpointStore) -> Vec<
     merged.extend(pool);
     let merged = dedup_preserve_order(merged);
 
-    let (ready, cooling): (Vec<_>, Vec<_>) = merged
+    let (mut ready, mut cooling): (Vec<_>, Vec<_>) = merged
         .into_iter()
         .partition(|ep| !store.is_cooling_down(ep));
+    // 续试只改变组内顺序，不能让冷却端点插队。
+    if let Some(cursor) = cursor {
+        for group in [&mut ready, &mut cooling] {
+            if let Some(i) = group.iter().position(|ep| ep == cursor) {
+                group.rotate_left(i);
+                break;
+            }
+        }
+    }
     ready.into_iter().chain(cooling).collect()
 }
 

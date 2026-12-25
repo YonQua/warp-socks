@@ -2,7 +2,7 @@
 
 基于 Rust 的 Cloudflare WARP 代理，支持 SOCKS5、SOCKS4 和 HTTP，共用一个监听端口。面向 Linux Docker 部署，无需内核 WireGuard 或 TUN 设备。
 
-- 默认使用 MASQUE，自动注册；不可用时回退 WireGuard。
+- 首次优先 MASQUE，支持自动注册和 WireGuard 回退。
 - 支持 IPv4/IPv6，目标域名通过隧道解析。
 - 可选 Psiphon 地区前置，最终出口仍为 Cloudflare。
 - 出口故障自动恢复，注册凭据持久化保存。
@@ -63,7 +63,7 @@ docker compose up -d
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `WARP_SOCKS_ENABLE_MASQUE` | `1` | 优先 MASQUE，失败回退 WireGuard；`0` 为仅使用 WireGuard |
+| `WARP_SOCKS_ENABLE_MASQUE` | `1` | 首次优先 MASQUE，普通模式两套凭据齐备后可延迟竞速；`0` 为仅使用 WireGuard |
 | `TEAMS_TOKEN` | 空 | WireGuard 首次注册需要；已有账户可留空 |
 | `SOCKS_LISTEN_ADDRS` | `auto` | 自动监听 IPv4/IPv6；也可填写逗号分隔的本机地址 |
 | `SOCKS_LISTEN_PORT` | `1080` | auto 模式监听端口 |
@@ -103,7 +103,7 @@ docker compose down                # 停止服务
 
 账户和凭据保存在 `./data`，重建容器时会复用。请备份并保护此目录；无需为普通连接故障删除注册信息。
 
-服务最多接受 64 条并发代理连接，满载时关闭新连接。出口恢复期间，新连接最多等待 5 秒；已有连接可能断开，需要客户端重新连接，代理不会重放业务请求。
+服务最多同时处理 64 条代理连接。满载时另有最多 8 条 TCP 连接可等待 10 毫秒获取名额，等待超时或队列已满时关闭连接。出口恢复期间最多 32 条连接等待，默认等待 5 秒（`WARP_SOCKS_RECOVERY_WAIT`）；已有连接可能断开，需要客户端重新连接，代理不会重放业务请求。
 
 ## 故障排查
 
@@ -112,7 +112,7 @@ docker compose down                # 停止服务
 | `connection refused` | 容器是否运行、监听地址是否正确、客户端是否能访问服务器网络 |
 | 端口可连接但请求失败 | 查看 `出口准备失败`、`出口探测失败` 等日志；监听存在不代表出口已就绪 |
 | WireGuard 注册失败 | 检查 Token 格式、有效期和 `data` 目录权限；遇到 429 等待服务端限流解除 |
-| `代理连接容量已满` | 降低并发，检查客户端是否长期占用连接 |
+| `代理连接容量已满` | 检查 `stage=admission` 的 `queue_full` 或 `timeout`，排查并发突发与长连接占用 |
 | UDP 不可用 | 确认使用 WireGuard，并检查 UDP relay 随机端口的网络可达性 |
 | 容器反复退出 | 检查端口冲突、配置错误、目录权限和 OOM/退出码 |
 

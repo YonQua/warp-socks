@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use crate::tunnel::Trick;
 
-// 健康探测是运维策略，不应反向依赖某个 Outbound 的私有协议预算。63 秒保持
-// 现有默认行为，并覆盖各后端有界的 connect_tcp 实现。
-const HEALTHCHECK_PROBE_TIMEOUT_DEFAULT: u64 = 63;
+// 运行期探测只判断当前出口是否可用，业务拨号仍使用各后端的完整预算。
+const HEALTHCHECK_PROBE_TIMEOUT_DEFAULT: u64 = 8;
 
 pub struct AppConfig {
+    pub recovery_wait: Duration,
     pub state_dir: PathBuf,
     pub wg_conf: PathBuf,
     pub account_json: PathBuf,
@@ -46,6 +46,7 @@ impl AppConfig {
     pub fn from_env() -> Self {
         let state_dir = PathBuf::from(env_var("WARP_SOCKS_STATE_DIR", "/etc/warp-socks"));
         Self {
+            recovery_wait: recovery_wait(),
             wg_conf: state_dir.join("wg0.conf"),
             account_json: state_dir.join("account.json"),
             endpoint_state_file: state_dir.join("endpoint-state.json"),
@@ -103,6 +104,15 @@ impl AppConfig {
             healthcheck_interval: Duration::from_secs(10),
         }
     }
+}
+
+fn recovery_wait() -> Duration {
+    let seconds = env_var("WARP_SOCKS_RECOVERY_WAIT", "5")
+        .parse()
+        .ok()
+        .filter(|n| (1..=60).contains(n))
+        .unwrap_or(5);
+    Duration::from_secs(seconds)
 }
 
 fn env_var(name: &str, default: &str) -> String {

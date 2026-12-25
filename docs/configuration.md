@@ -11,11 +11,12 @@
 | `WARP_SOCKS_STARTUP_EGRESS_PROBE_DELAY`    | `1`    | 启动阶段两次探测之间的间隔秒数         |
 | `WARP_SOCKS_STARTUP_EGRESS_PROBE_TIMEOUT`  | `5`    | 单次启动出口探测超时秒数（基础 WARP 和地区候选出口）    |
 | `WARP_SOCKS_STARTUP_SOCKS_READY_TIMEOUT`   | `20`   | 每个基础 WARP 候选、地区候选出口各自的就绪探测预算；不包含注册、节点列表下载或握手，不是全部候选的总预算    |
-| `WARP_SOCKS_HEALTHCHECK_PROBE_TIMEOUT`     | `63`   | 运行期单次健康检查探测的独立总预算（秒） |
-| `WARP_SOCKS_HEALTHCHECK_FAILURE_THRESHOLD` | `3`    | MASQUE / 地区模式连续失败阈值；普通 WireGuard 固定为 1 |
+| `WARP_SOCKS_HEALTHCHECK_PROBE_TIMEOUT`     | `8`   | 运行期单次健康检查探测的独立总预算（秒） |
+| `WARP_SOCKS_HEALTHCHECK_FAILURE_THRESHOLD` | `3`    | Trace 和独立 HTTPS 复核均失败的连续次数，适用于所有出口 |
 | `WARP_RS_TRICK`                            | `none` | 反审查伪装包模式，`none`/`t1`/`t2` |
 | `WARP_SOCKS_STATE_DIR` | `/etc/warp-socks` | 账户、凭据与配置快照的保存目录 |
-| `WARP_SOCKS_ENABLE_MASQUE`                 | `1`    | 首层优先 MASQUE H3，失败回退 WireGuard；`0` 表示首层只用 WireGuard。`PSIPHON_COUNTRY` 非空时最终一层始终为 MASQUE H2，独立于此开关 |
+| `WARP_SOCKS_RECOVERY_WAIT` | `5` | 恢复等待秒数，1–60，非法值回退 5；不包含目标拨号 |
+| `WARP_SOCKS_ENABLE_MASQUE`                 | `1`    | 首次优先 MASQUE H3，双凭据普通模式支持延迟竞速；`0` 表示首层只用 WireGuard。`PSIPHON_COUNTRY` 非空时最终一层始终为 MASQUE H2，独立于此开关 |
 
 时间参数单位均为秒。各候选的就绪预算受整轮 120 秒准备预算约束；最终出口验证通过后发布到监听入口，没有额外的 SOCKS 就绪探测。缩短超时可能使慢链路在可用前就被判定失败，通常保持默认值即可。
 
@@ -72,6 +73,24 @@ AT AU BE BG CA CH CZ DE DK EE ES FI FR GB HR HU IE IN IT JP LV NL NO PL PT RO RS
 | `endpoint-state.json` | WireGuard 候选选择记录 |
 | `wg0.conf` | 已验证 WireGuard 配置快照 |
 
-仓库 Compose 默认限制内存 256 MiB、CPU 0.5，日志轮转为 10m × 3。资源限制可以按负载调整；不代表已经完成该限额下的压力验收。入口最多 64 条连接，满载关闭新连接；UDP 每个 association 最多 64 个目标，全进程最多 128 个目标 worker，报文字节额度 8 MiB。
+仓库 Compose 默认限制内存 256 MiB、CPU 0.5，日志轮转为 10m × 3。资源限制可以按负载调整；不代表已经完成该限额下的压力验收。入口最多同时处理 64 条业务连接，IPv4 和 IPv6 共用名额，另有 8 个临时接入等待名额；UDP 每个 association 最多 64 个目标，全进程最多 128 个目标 worker，报文字节额度 8 MiB。
 
-健康检查只表示出口探测结果，不代表入口仍有空闲容量。出口恢复期间，新连接最多等待 5 秒；已有连接可能断开，需要客户端重新连接。
+接入等待从 TCP accept 后开始，预算 10 毫秒，计入 10 秒握手时限。超时或临时名额耗尽时直接关闭 TCP，此时还没有协商代理协议。日志用 `stage=admission` 区分接入等待和出口恢复。未收到协议首字节的空连接超时仅记录 DEBUG，已开始的握手失败仍记录 WARN。
+
+健康检查只表示出口探测结果，不代表入口仍有空闲容量。SOCKS5 完成协商和请求解析后再等待出口。64 条连接中最多 32 条等待恢复，等待超时或等待槽位耗尽回复 `0x01`。
+
+普通模式已有两套凭据时，优先最近成功协议，1 秒后启动另一协议。连续两轮建立失败的协议冷却 30 秒，另一协议失败可提前重试。WG 候选仍串行，每次握手等待 7 秒。
+
+Trace 异常后经同一出口访问 `https://www.gstatic.com/generate_204` 复核。后续每轮间隔 1 秒，并行检查 Trace 和独立目标，各最多 3 秒，Trace 成功或明确关闭时立即结束复核。首次 Trace 失败后进入 60 秒身份复核窗口。两项均失败时可预建备用出口，复核恢复正常即取消。明确 `warp=off` 或后端终止立即撤销。软切换时旧连接按所属出口的统一截止时间最多排空 30 秒。同一 WG 身份等待旧设备释放后再握手。HTTP 普通请求逐次选择出口，CONNECT 和 Upgrade 绑定各自的出口。日志中 `cycle` 关联出口和请求，`outage_ms` 包含失败轮次及退避，不含故障发现时间。
+
+普通模式的 WireGuard 后端终止或连续双探测失败时，当前端点冷却 30 秒。身份复核过期、明确 `warp=off` 和地区链路故障不计入端点冷却。续试仅在同一冷却分组内轮转，所有端点都在冷却时仍串行尝试。
+
+### 恢复诊断
+
+- 心跳为零表示出口尚未就绪或已撤销，健康检查返回失败。只有有效的非零时间戳才计算过期时长。
+- 统计恢复时间时排除首次启动的 `phase=startup`。重新准备出口标记为 `phase=recovery`，已就绪的备用出口接管单独记录。
+
+- `detection_ms` 从本轮异常 Trace 探测开始计到复核结束，不包含探测前的轮询间隔。后端直接终止或首次即发现身份失效时跳过复核。
+- `outage_ms` 从恢复开始计到候选就绪，`wait_ms` 是单个请求等待分配出口的时长。两者可能重叠。
+- SOCKS5 的 `stage=dns_timeout` 与 `stage=connect_timeout` 区分已确认的解析超时和连接阶段或整体预算耗尽。无解析记录返回 `0x04`，只有后端明确报告连接被拒绝才返回 `0x05`。混合或未知故障返回 `0x01`。
+- 同一出口同一查询的并发等待者共享本次结果。传输错误不写入 TTL 缓存，下一批请求可以重新查询。

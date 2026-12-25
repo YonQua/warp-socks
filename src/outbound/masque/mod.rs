@@ -75,6 +75,16 @@ pub struct Masque {
     dns: doh::DnsCache,
 }
 
+// 空记录不能掩盖另一个地址族或解析器的传输错误。
+fn remember_dns_error(last: &mut Option<anyhow::Error>, error: anyhow::Error) {
+    let negative = error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound);
+    if last.is_none() || !negative {
+        *last = Some(error)
+    }
+}
+
 impl Masque {
     /// 用注册凭据建立 MASQUE 连接。
     ///
@@ -130,6 +140,19 @@ impl Masque {
         if let Some(ip) = self.dns.cached(domain).await {
             return Ok(ip);
         }
+        let key = domain.to_owned();
+        self.dns
+            .pending
+            .run(&key, async {
+                if let Some(ip) = self.dns.cached(domain).await {
+                    return Ok(ip);
+                }
+                self.query_domain(domain).await
+            })
+            .await
+    }
+
+    async fn query_domain(&self, domain: &str) -> Result<IpAddr> {
         let mut last_err = None;
         for record_type in [RecordType::A, RecordType::Aaaa] {
             match self.doh_query(domain, record_type).await {
@@ -138,7 +161,7 @@ impl Masque {
                     // A-only 或 AAAA-only 域名在第一种记录类型上没有答案是正常
                     // 回退路径；只有两种类型都失败时才由最终连接错误对外报告。
                     debug!("DoH 查询 {domain}（{record_type:?}）未命中: {e:#}");
-                    last_err = Some(e);
+                    remember_dns_error(&mut last_err, e);
                 }
             }
         }
@@ -151,7 +174,9 @@ impl Masque {
         for doh_addr in doh::DOH_ADDRS {
             match self.doh_query_via(doh_addr, domain, record_type).await {
                 Ok(ip) => return Ok(ip),
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    remember_dns_error(&mut last_err, e);
+                }
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow!("无 DoH 候选地址")))
@@ -203,9 +228,7 @@ async fn open_bi_bounded(
     match tokio::time::timeout(OPEN_TIMEOUT, conn.open_bi()).await {
         Ok(Ok(pair)) => Ok(pair),
         Ok(Err(e)) => Err(anyhow!("open_bi 失败: {e}")),
-        Err(_) => Err(anyhow!(
-            "open_bi 超时（{OPEN_TIMEOUT:?}，多半是边缘并发流配额耗尽）"
-        )),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("open_bi 超时（{OPEN_TIMEOUT:?}）"))),
     }
 }
 
@@ -218,10 +241,9 @@ impl Outbound for Masque {
     async fn connect_tcp(&self, host: Host, port: u16) -> io::Result<Connected> {
         tokio::time::timeout(CONNECT_TIMEOUT, async {
             let ip = match host {
-                Host::Domain(d) => self
-                    .resolve_domain(&d)
-                    .await
-                    .map_err(|e| io_err(format!("DoH 解析 {d} 失败: {e:#}")))?,
+                Host::Domain(d) => self.resolve_domain(&d).await.map_err(|e| {
+                    crate::dns::lookup_error(e.context(format!("DoH 解析 {d} 失败")))
+                })?,
                 Host::Ip(ip) => ip,
             };
             // authority 用 SocketAddr 的 Display 而非裸 `{ip}:{port}` 拼接：IPv6 字面量
@@ -231,10 +253,9 @@ impl Outbound for Masque {
 
             // colo 不在这里打日志：连上后交给调用方跟"已建立"合并成一行，避免
             // 同一次连接的信息分散在两个模块、并发时靠时间戳猜配对。
-            let (stream, colo) = self
-                .connect_stream(&authority)
-                .await
-                .map_err(|e| io_err(format!("MASQUE CONNECT {authority} 失败: {e:#}")))?;
+            let (stream, colo) = self.connect_stream(&authority).await.map_err(|e| {
+                connect_error(e.context(format!("MASQUE CONNECT {authority} 失败")))
+            })?;
             Ok(Connected {
                 stream,
                 note: colo.map(|c| format!("colo={c}")),
@@ -395,9 +416,14 @@ async fn drain_download(
     recv: &mut quinn::RecvStream,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> io::Result<()> {
-    let mut buf = vec![0u8; RELAY_BUF];
+    // 短流按帧分配；大帧仍聚合读取，避免每个 QUIC 数据块单独写入下游。
+    let mut buf = Vec::new();
     while let Some(frame_type) = read_varint_or_eof(recv).await? {
         let mut remaining = read_varint(recv).await?;
+        let needed = remaining.min(RELAY_BUF as u64) as usize;
+        if needed > buf.len() {
+            buf.resize(needed.next_power_of_two(), 0);
+        }
         while remaining > 0 {
             let chunk = remaining.min(RELAY_BUF as u64) as usize;
             // DATA 是字节流：已到达的负载立即交付，只在帧内 EOF 时报截断。
@@ -449,8 +475,15 @@ async fn drain_upload(
 
 /// 绑定本地 UDP socket，源连接 ID 用 20 字节（对齐 warp-svc，避免 4 字节 SCID 触发边缘 PROTOCOL_VIOLATION）。
 fn build_endpoint() -> Result<quinn::Endpoint> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").context("绑定 UDP socket 失败")?;
-    socket.set_nonblocking(true).ok();
+    let socket = (|| -> io::Result<std::net::UdpSocket> {
+        let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?;
+        socket.set_only_v6(false)?;
+        socket.bind(&SocketAddr::from(([0u16; 8], 0)).into())?;
+        Ok(socket.into())
+    })()
+    .or_else(|_| std::net::UdpSocket::bind("0.0.0.0:0"))
+    .context("绑定 UDP socket 失败")?;
+    socket.set_nonblocking(true)?;
     let mut epc = quinn::EndpointConfig::default();
     epc.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(20)));
     let runtime = quinn::default_runtime().context("需在 tokio 上下文调用")?;
@@ -510,9 +543,9 @@ async fn dial_one(
             warn!("边缘 {addr} 不可达（{e}）");
             Err(anyhow!("边缘 {addr} 不可达（{e}）"))
         }
-        Err(_) => {
-            warn!("边缘 {addr} 拨号超时（{DIAL_TIMEOUT:?}）");
-            Err(anyhow!("边缘 {addr} 拨号超时（{DIAL_TIMEOUT:?}）"))
+        Err(e) => {
+            warn!("stage=masque_handshake_timeout 边缘 {addr} 拨号超时（{DIAL_TIMEOUT:?}）");
+            Err(anyhow::Error::new(e).context(format!("边缘 {addr} 拨号超时（{DIAL_TIMEOUT:?}）")))
         }
     }
 }
@@ -557,8 +590,17 @@ async fn read_varint_or_eof(recv: &mut quinn::RecvStream) -> io::Result<Option<u
     Ok(varint::read(&buf[..len]).map(|(value, _)| value))
 }
 
-fn io_err(msg: String) -> io::Error {
-    io::Error::other(msg)
+fn connect_error(error: anyhow::Error) -> io::Error {
+    let kind = if error.is::<tokio::time::error::Elapsed>()
+        || error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
+    {
+        io::ErrorKind::TimedOut
+    } else {
+        io::ErrorKind::Other
+    };
+    io::Error::new(kind, error.into_boxed_dyn_error())
 }
 
 #[cfg(test)]

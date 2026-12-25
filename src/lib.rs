@@ -2,6 +2,7 @@ pub mod appconfig;
 pub mod config;
 pub(crate) mod dataplane;
 pub mod dns;
+mod egress;
 pub mod endpoint;
 pub mod fsutil;
 pub mod health;

@@ -7,7 +7,7 @@
 // 产出的 RegCredentials 走 MASQUE over QUIC/H3。
 
 use std::fs;
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -301,6 +301,27 @@ fn reserved_bytes(client_id: &str) -> [u8; 3] {
 /// # Errors
 /// 账户字段缺失、密钥/地址或 endpoint 无效时返回错误。
 pub fn build_wg_config(account: &WgAccount, endpoint_override: Option<&str>) -> Result<WgConfig> {
+    let build = wg_config_builder(account)?;
+    let endpoint_host = endpoint_override
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            account
+                .config
+                .peers
+                .first()
+                .map(|p| p.endpoint.host.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("engage.cloudflareclient.com:2408");
+    let endpoint = endpoint_host
+        .to_socket_addrs()
+        .with_context(|| format!("Endpoint 解析失败: {endpoint_host}"))?
+        .next()
+        .with_context(|| format!("Endpoint 无法解析为地址: {endpoint_host}"))?;
+    Ok(build(endpoint))
+}
+
+pub(crate) fn wg_config_builder(account: &WgAccount) -> Result<impl Fn(SocketAddr) -> WgConfig> {
     if account.private_key.is_empty() {
         bail!("WireGuard 配置缺少 PrivateKey。");
     }
@@ -321,22 +342,6 @@ pub fn build_wg_config(account: &WgAccount, endpoint_override: Option<&str>) -> 
         bail!("账户信息缺少 IPv6 地址。");
     }
 
-    let endpoint_host = endpoint_override
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            if peer.endpoint.host.is_empty() {
-                "engage.cloudflareclient.com:2408".to_string()
-            } else {
-                peer.endpoint.host.clone()
-            }
-        });
-
-    let endpoint = endpoint_host
-        .to_socket_addrs()
-        .with_context(|| format!("Endpoint 解析失败: {endpoint_host}"))?
-        .next()
-        .with_context(|| format!("Endpoint 无法解析为地址: {endpoint_host}"))?;
     let address_v4 = address_v4
         .split('/')
         .next()
@@ -348,11 +353,14 @@ pub fn build_wg_config(account: &WgAccount, endpoint_override: Option<&str>) -> 
         .and_then(|value| value.parse().ok())
         .context("账户 IPv6 地址无效")?;
 
-    Ok(WgConfig {
-        private_key: decode_key(&account.private_key)?,
-        peer_public_key: decode_key(&peer.public_key)?,
+    let private_key = decode_key(&account.private_key)?;
+    let peer_public_key = decode_key(&peer.public_key)?;
+    let reserved = reserved_bytes(&account.config.client_id);
+    Ok(move |endpoint| WgConfig {
+        private_key,
+        peer_public_key,
         endpoint,
-        reserved: reserved_bytes(&account.config.client_id),
+        reserved,
         address_v4,
         address_v6,
     })

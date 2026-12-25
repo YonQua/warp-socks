@@ -32,7 +32,16 @@ impl WgOutbound {
         trick: Trick,
         handshake_timeout: Duration,
     ) -> Result<Self> {
+        Self::establish_owned(config, trick, handshake_timeout, None).await
+    }
+    pub(crate) async fn establish_owned(
+        config: &WgConfig,
+        trick: Trick,
+        handshake_timeout: Duration,
+        identity: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<Self> {
         let mut tunnel = WgTunnel::connect(config, trick).await?;
+        tunnel.identity = identity;
         tunnel.handshake(handshake_timeout).await?;
         let observer = tunnel.observer();
         let net = Net::new_observed(tunnel, build_net_config(config), observer)

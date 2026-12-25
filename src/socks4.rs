@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{timeout_at, Instant};
 
-use crate::outbound::{Host, Outbound};
+use crate::outbound::Host;
 use crate::relay;
 
 const CMD_CONNECT: u8 = 0x01;
@@ -47,7 +47,7 @@ async fn reply(client: &mut TcpStream, code: u8) -> Result<()> {
 pub(crate) async fn handle_client(
     mut client: TcpStream,
     peer: SocketAddr,
-    outbound: &dyn Outbound,
+    handle: crate::egress::Handle,
     deadline: Instant,
 ) -> Result<()> {
     let (host, port, target_display) = timeout_at(deadline, async {
@@ -79,14 +79,26 @@ pub(crate) async fn handle_client(
     .await
     .context("SOCKS4 握手超时")??;
 
-    let conn = match relay::connect(outbound, host, port).await {
-        Ok(s) => s,
+    let selected = match handle.acquire(Some(&client)).await {
+        Ok(out) => out,
         Err(e) => {
-            let _ = reply(&mut client, REJECTED).await;
-            return Err(e).with_context(|| format!("隧道内连接 {target_display} 失败"));
+            reply(&mut client, REJECTED).await?;
+            return Err(e);
         }
     };
-    reply(&mut client, GRANTED).await?;
+    let outbound = &*selected.outbound;
+    selected
+        .run(async {
+            let conn = match relay::connect(outbound, host, port).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = reply(&mut client, REJECTED).await;
+                    return Err(e).with_context(|| format!("隧道内连接 {target_display} 失败"));
+                }
+            };
+            reply(&mut client, GRANTED).await?;
 
-    relay::tunnel_tcp(peer, &target_display, outbound.name(), client, conn).await
+            relay::tunnel_tcp(peer, &target_display, outbound.name(), client, conn).await
+        })
+        .await
 }
