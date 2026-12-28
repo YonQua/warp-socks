@@ -118,47 +118,48 @@ pub(super) async fn connect_tcp(net: &Net, host: Host, port: u16) -> std::io::Re
     })
 }
 
-// UDP 解析等待 A/AAAA 完成后按 A 优先、AAAA 兜底返回；TCP 使用独立地址族竞速。
-pub(super) async fn resolve_targets(
+// UDP 每个目标只绑定一个地址。优先 A，AAAA 先完成也不能抢占仍在解析的 A。
+pub(super) async fn resolve_udp_target(
     net: &Net,
     host: Host,
     port: u16,
-) -> std::io::Result<Vec<SocketAddr>> {
-    match host {
-        Host::Ip(ip) => Ok(vec![SocketAddr::new(ip, port)]),
-        Host::Domain(name) => {
-            let (a, aaaa) = tokio::join!(
-                resolve(net, DNS_SERVER, &name, RecordType::A, DNS_TIMEOUT),
-                resolve(net, DNS_SERVER, &name, RecordType::Aaaa, DNS_TIMEOUT),
-            );
-            let mut targets = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            let mut errors = Vec::new();
-            for result in [a, aaaa] {
-                match result {
-                    Ok(resolved) => targets.extend(
-                        resolved
-                            .into_iter()
-                            .filter(|ip| seen.insert(*ip))
-                            .map(|ip| SocketAddr::new(ip, port)),
-                    ),
-                    Err(error) => errors.push(error.to_string()),
-                }
-            }
-            if targets.is_empty() {
-                let detail = if errors.is_empty() {
-                    "A/AAAA 均无记录".to_string()
-                } else {
-                    errors.join("; ")
-                };
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AddrNotAvailable,
-                    format!("隧道内解析域名 {name} 失败: {detail}"),
-                ));
-            }
-            Ok(targets)
-        }
+) -> std::io::Result<SocketAddr> {
+    let name = match host {
+        Host::Ip(ip) => return Ok(SocketAddr::new(ip, port)),
+        Host::Domain(name) => name,
+    };
+
+    let lookup = |kind| resolve(net, DNS_SERVER, &name, kind, DNS_TIMEOUT);
+    let query_a = lookup(RecordType::A);
+    let query_aaaa = lookup(RecordType::Aaaa);
+    tokio::pin!(query_a, query_aaaa);
+
+    let (a, completed_aaaa) = tokio::select! {
+        biased;
+        a = &mut query_a => (a, None),
+        aaaa = &mut query_aaaa => (query_a.await, Some(aaaa)),
+    };
+    if let Ok([ip, ..]) = a.as_deref() {
+        return Ok(SocketAddr::new(*ip, port));
     }
+
+    let aaaa = match completed_aaaa {
+        Some(result) => result,
+        None => query_aaaa.await,
+    };
+    if let Ok([ip, ..]) = aaaa.as_deref() {
+        return Ok(SocketAddr::new(*ip, port));
+    }
+
+    let detail = match (a, aaaa) {
+        (Err(a), Err(aaaa)) => format!("{a}; {aaaa}"),
+        (Err(error), _) | (_, Err(error)) => error.to_string(),
+        _ => "A/AAAA 均无记录".to_string(),
+    };
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrNotAvailable,
+        format!("隧道内解析域名 {name} 失败: {detail}"),
+    ))
 }
 
 fn interleave_addresses(targets: Vec<SocketAddr>) -> Vec<SocketAddr> {

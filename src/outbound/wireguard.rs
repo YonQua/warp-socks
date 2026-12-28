@@ -104,16 +104,7 @@ impl Outbound for WgOutbound {
     }
 
     async fn connect_udp(&self, host: Host, port: u16) -> std::io::Result<Box<dyn Datagram>> {
-        let target = ip::resolve_targets(&self.net, host, port)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::AddrNotAvailable,
-                    "域名未解析到 UDP 目标地址",
-                )
-            })?;
+        let target = ip::resolve_udp_target(&self.net, host, port).await?;
         let bind_addr = match target {
             SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
